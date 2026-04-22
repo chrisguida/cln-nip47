@@ -1203,6 +1203,123 @@ async def test_notifications(nostr_relay, node_factory, get_plugin):  # noqa: F8
 
 
 @pytest.mark.asyncio
+async def test_notifications_bolt12(nostr_relay, node_factory, get_plugin):  # noqa: F811
+    """Verify payment_sent and payment_received notifications populate
+    offer_issuer, payer_note, and offer_id for BOLT12 payments
+    (#1952 compliance)."""
+    url = nostr_relay
+    l1, l2, l3 = node_factory.line_graph(
+        3,
+        wait_for_announce=True,
+        opts=[
+            {
+                "log-level": "debug",
+                "plugin": get_plugin,
+                "nip47-relays": url,
+                "broken_log": r"Relay receiver exited with error|Connection failed",
+            },
+            {"log-level": "debug"},
+            {"log-level": "debug"},
+        ],
+    )
+    uri_res = l1.rpc.call("nip47-create", ["test1"])
+    uri_str = uri_res["uri"]
+    client_pubkey = PublicKey.parse(uri_res["clientkey_public"])
+
+    uri = NostrWalletConnectUri.parse(uri_str)
+    signer = NostrSigner.keys(Keys(uri.secret()))
+    client = Client(signer)
+    await client.add_relay(RelayUrl.parse(url))
+    await client.connect()
+    await fetch_info_event(client, uri)
+
+    # --- payment_sent: l1 pays an offer minted by l3 ---
+    # Size the first payment large enough to seed return liquidity for l3 -> l1.
+    l3_offer = l3.rpc.call(
+        "offer",
+        {
+            "amount": 500000000,
+            "description": "bolt12-notif-sent",
+            "issuer": "l3-issuer",
+        },
+    )["bolt12"]
+    fetched = l1.rpc.call(
+        "fetchinvoice",
+        {"offer": l3_offer, "payer_note": "hello-from-l1"},
+    )
+    (sent_responses, _sent_pay) = await fetch_event_responses(
+        client,
+        client_pubkey,
+        23196,
+        lambda: l1.rpc.call("pay", [fetched["invoice"]]),
+        1,
+    )
+    assert len(sent_responses) == 1
+    sent_content = json.loads(
+        await signer.nip04_decrypt(uri.public_key(), sent_responses[0].content())
+    )
+    LOGGER.info(f"payment_sent bolt12 notif: {sent_content}")
+    assert sent_content["notification_type"] == "payment_sent"
+    assert sent_content["notification"]["type"] == "outgoing"
+    assert sent_content["notification"]["amount"] == 500000000
+    assert sent_content["notification"]["description"] == "bolt12-notif-sent"
+    assert sent_content["notification"]["offer_issuer"] == "l3-issuer"
+    assert sent_content["notification"]["payer_note"] == "hello-from-l1"
+    assert sent_content["notification"]["offer_id"] is not None
+
+    # Wait for liquidity to settle so l3 -> l1 is payable.
+    wait_for(
+        lambda: (
+            l2.rpc.call("listpeerchannels", [l1.info["id"]])["channels"][0][
+                "spendable_msat"
+            ]
+            > 3000
+        )
+    )
+    wait_for(
+        lambda: (
+            l3.rpc.call("listpeerchannels", [l2.info["id"]])["channels"][0][
+                "spendable_msat"
+            ]
+            > 3000
+        )
+    )
+
+    # --- payment_received: l1 mints an offer, l3 pays it ---
+    l1_offer = l1.rpc.call(
+        "offer",
+        {
+            "amount": 3000,
+            "description": "bolt12-notif-recv",
+            "issuer": "l1-issuer",
+        },
+    )["bolt12"]
+    fetched_l3 = l3.rpc.call(
+        "fetchinvoice",
+        {"offer": l1_offer, "payer_note": "hello-from-l3"},
+    )
+    (recv_responses, _recv_pay) = await fetch_event_responses(
+        client,
+        client_pubkey,
+        23196,
+        lambda: l3.rpc.call("pay", [fetched_l3["invoice"]]),
+        1,
+    )
+    assert len(recv_responses) == 1
+    recv_content = json.loads(
+        await signer.nip04_decrypt(uri.public_key(), recv_responses[0].content())
+    )
+    LOGGER.info(f"payment_received bolt12 notif: {recv_content}")
+    assert recv_content["notification_type"] == "payment_received"
+    assert recv_content["notification"]["type"] == "incoming"
+    assert recv_content["notification"]["amount"] == 3000
+    assert recv_content["notification"]["description"] == "bolt12-notif-recv"
+    assert recv_content["notification"]["offer_issuer"] == "l1-issuer"
+    assert recv_content["notification"]["payer_note"] == "hello-from-l3"
+    assert recv_content["notification"]["offer_id"] is not None
+
+
+@pytest.mark.asyncio
 async def test_pay_invoice(nostr_relay, node_factory, get_plugin):  # noqa: F811
     url = nostr_relay
     l1, l2 = node_factory.line_graph(
