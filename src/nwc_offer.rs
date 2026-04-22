@@ -145,6 +145,7 @@ async fn make_offer(
             amount: params.amount.map_or("any".to_owned(), |a| a.to_string()),
             optional_recurrence: None,
             proportional_amount: None,
+            fronting_nodes: None,
         })
         .await
         .map_err(|e| nip47::NIP47Error {
@@ -501,6 +502,7 @@ async fn pay_with_xpay_full(
             retry_for: None,
             layers: None,
             invstring: bolt12_invoice,
+            payer_note: None,
         })
         .await
         .map_err(|e| map_cln_error_to_nip47(&e, id, true))?;
