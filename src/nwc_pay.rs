@@ -52,6 +52,27 @@ async fn pay_invoice(
 
     let decoded_invoice = decode_and_validate_invoice(&mut rpc, &params).await?;
 
+    if matches!(
+        decoded_invoice.item_type,
+        cln_rpc::model::responses::DecodeType::BOLT12_OFFER
+    ) {
+        drop(rpc);
+        let offer_params = nip47::PayOfferRequest {
+            offer: params.invoice.clone(),
+            amount: params.amount,
+            payer_note: None,
+            id: params.id.clone(),
+        };
+        let (resp, id) = crate::nwc_offer::pay_offer(plugin, offer_params, label).await?;
+        return Ok((
+            nip47::PayInvoiceResponse {
+                preimage: resp.preimage,
+                fees_paid: resp.fees_paid,
+            },
+            id,
+        ));
+    }
+
     let id = get_payment_id(&params, &decoded_invoice)?;
 
     let invoice_amt_msat = get_invoice_amount_msat(&decoded_invoice, &id)?;
@@ -101,6 +122,8 @@ async fn decode_and_validate_invoice(
     if !matches!(
         invoice_decoded.item_type,
         cln_rpc::model::responses::DecodeType::BOLT11_INVOICE
+            | cln_rpc::model::responses::DecodeType::BOLT12_INVOICE
+            | cln_rpc::model::responses::DecodeType::BOLT12_OFFER
     ) {
         return Err((
             nip47::NIP47Error {
@@ -120,20 +143,18 @@ fn get_payment_id(
 ) -> Result<String, (nip47::NIP47Error, Option<String>)> {
     let id = if let Some(i) = &params.id {
         i.clone()
+    } else if let Some(h) = decoded_invoice.payment_hash.as_ref() {
+        h.to_string()
+    } else if let Some(h) = decoded_invoice.invoice_payment_hash.as_ref() {
+        h.clone()
     } else {
-        decoded_invoice
-            .payment_hash
-            .as_ref()
-            .ok_or_else(|| {
-                (
-                    nip47::NIP47Error {
-                        code: nip47::ErrorCode::Internal,
-                        message: "payment_hash missing in decoded invoice".to_owned(),
-                    },
-                    None,
-                )
-            })?
-            .to_string()
+        return Err((
+            nip47::NIP47Error {
+                code: nip47::ErrorCode::Internal,
+                message: "payment_hash missing in decoded invoice".to_owned(),
+            },
+            None,
+        ));
     };
 
     Ok(id)
@@ -145,7 +166,7 @@ fn get_invoice_amount_msat(
 ) -> Result<u64, (nip47::NIP47Error, Option<String>)> {
     decoded_invoice
         .amount_msat
-        .as_ref()
+        .or(decoded_invoice.invoice_amount_msat)
         .ok_or_else(|| {
             (
                 nip47::NIP47Error {
@@ -155,7 +176,7 @@ fn get_invoice_amount_msat(
                 Some(id.to_owned()),
             )
         })
-        .map(Amount::msat)
+        .map(|a| a.msat())
 }
 
 async fn load_nwc_and_check_budget(

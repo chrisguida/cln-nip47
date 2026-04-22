@@ -190,7 +190,7 @@ pub async fn pay_offer_response(
     }]
 }
 
-async fn pay_offer(
+pub(crate) async fn pay_offer(
     plugin: Plugin<PluginState>,
     params: nip47::PayOfferRequest,
     label: &str,
