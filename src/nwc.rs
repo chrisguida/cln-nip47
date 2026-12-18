@@ -1,7 +1,11 @@
-use std::{borrow::Cow, time::Duration};
+use std::{
+    borrow::Cow,
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 
 use anyhow::anyhow;
-use cln_plugin::Plugin;
+use cln_plugin::{Plugin, messages::Configuration};
 use nostr_sdk::{
     Alphabet,
     Client,
@@ -48,6 +52,31 @@ use crate::{
     util::{build_capabilities, build_notifications_vec, is_read_only_nwc},
 };
 
+/// Relay connections follow lightningd's `proxy` and `always-use-proxy`:
+/// every relay goes through the proxy when `always-use-proxy` is set,
+/// otherwise only `.onion` relays do.
+fn relay_connection(config: &Configuration) -> Result<Option<client::Connection>, client::Error> {
+    let Some(info) = &config.proxy else {
+        return Ok(None);
+    };
+    let bad = |msg: String| client::Error::Signer(SignerError::backend(std::io::Error::other(msg)));
+    let ip: IpAddr = info
+        .address
+        .parse()
+        .map_err(|e| bad(format!("Unsupported proxy address `{}`: {e}", info.address)))?;
+    let port = u16::try_from(info.port)
+        .map_err(|e| bad(format!("Invalid proxy port `{}`: {e}", info.port)))?;
+    let addr = SocketAddr::new(ip, port);
+    let target = if config.always_use_proxy.unwrap_or(false) {
+        log::info!("Connecting to all relays through proxy {addr}");
+        client::ConnectionTarget::All
+    } else {
+        log::debug!("Connecting to .onion relays through proxy {addr}");
+        client::ConnectionTarget::Onion
+    };
+    Ok(Some(client::Connection::new().proxy(addr).target(target)))
+}
+
 pub async fn run_nwc(
     plugin: Plugin<PluginState>,
     label: String,
@@ -61,7 +90,13 @@ pub async fn run_nwc(
     );
     let client_pubkey = Keys::new(nwc_store.uri.secret.clone()).public_key();
 
-    let client = Client::new(wallet_keys.clone());
+    let client = match relay_connection(&plugin.configuration())? {
+        Some(connection) => Client::builder()
+            .signer(wallet_keys.clone())
+            .opts(client::ClientOptions::new().connection(connection))
+            .build(),
+        None => Client::new(wallet_keys.clone()),
+    };
 
     log::debug!("relay_count:{}", nwc_store.uri.relays.len());
 
